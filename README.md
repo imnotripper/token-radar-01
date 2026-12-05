@@ -5,9 +5,10 @@
 # Token Launch Radar
 
 An entry for make.fun's **token-radar-01** bounty: a program that reads the sealed DefiLlama
-snapshot, ranks every protocol that records no token by what its launch would be worth, and hands
-in a static dashboard that shows the board, a detail view for each protocol, and the steps to
-farm it.
+snapshot, ranks every protocol that records no token by what its launch would be worth times the
+odds that it launches at all, and hands in a static dashboard that shows the board, the evidence
+for the model behind it, a detail view for each protocol, and the steps to farm it — with a
+verdict on whether farming it pays.
 
 ## Run it
 
@@ -22,10 +23,11 @@ of `dashboard/` and `screenshots/`, and `dossier.json` — the summary the judge
 
 ## The model
 
-Implied value is priced by **category comparables**, derived only from the snapshot's own figures:
+Implied value is a **fitted value times fitted odds**, both derived only from the snapshot's own
+figures, and both tested held-out inside the program before either is trusted:
 
 ```
-implied = TVL × category multiple × momentum × longevity
+implied = launch value (fitted log-log size curve) × token odds (fitted logistic)
 ```
 
 - **Universe.** Every protocol that records no token (no CoinGecko id, no symbol) and is not a
@@ -34,17 +36,33 @@ implied = TVL × category multiple × momentum × longevity
   Staking, Liquid Restaking, Restaked BTC and CEX are excluded, as are names ending in a version
   marker, names carrying the whole word *wrapped*, *staked* or *staking*, and names beginning with
   an exchange's name. The snapshot's 40-protocol watchlist is a subset and is always covered.
-- **Category multiple.** The median market-cap/TVL ratio of the category's tokenised protocols
-  (those recording a market cap). A category with fewer than 3 tokenised peers falls back to the
-  global median across all tokenised protocols, and its rows are marked low confidence.
-- **Momentum.** `1 + clamp(change_7d, −50%, +100%) × 0.0025`; 1 when the 7-day change is unreported.
-- **Longevity.** `0.85 + 0.30 × min(age_days, 1460) / 1460`, where age is the time the protocol has
-  run while recording no token; 1 when the listing day is unreported.
+  All 758 protocols are accounted for exactly once: 416 already record a token, 198 are ranked,
+  144 are set aside by these rules.
+- **Launch value.** A ridge regression of log market cap on log TVL over the tokenised peers
+  whose recorded cap is positive (128 of the 144 tokenised protocols; the rest record a cap of
+  zero). Six candidate terms — size, category offsets, momentum, longevity, chain count, size
+  curvature — are admitted one at a time and kept only when each lowers the held-out miss in
+  **both** tests the program runs: leave-one-out over all peers, and a walk-forward that fits the
+  older-listed dated peers and scores the newer. On this snapshot two terms survive (size and
+  curvature); the fitted curve misses by ×3.38 (leave-one-out) and ×2.62 (walk-forward) against
+  ×4.86 for the flat median multiple a plain comparables board uses. A refit on the 92 clean
+  comps (peers that are not themselves versioned or wrapped products) misses ×3.37 / ×1.97.
+- **Token odds.** A logistic fit over all 758 protocols — outcome: records a token — on size,
+  age, 7-day growth, chain reach and each category's own smoothed token rate. Scored by Brier:
+  0.2004 leave-one-out and 0.2055 walk-forward, against 0.2476 for always answering the base
+  rate (54.9%).
+- **The band.** Each row's P25–P75 band is its implied value spread by the value model's
+  out-of-sample residuals. The band held 50% of leave-one-out peers and 54% of walk-forward
+  peers, against the 50% a P25–P75 band claims; the dashboard prints both shares.
+- **Farm economics.** Every plan is costed at 0.02% of the protocol's TVL (min $250, max
+  $5,000). Assuming farmers supply a quarter of TVL between them and a launch gives 5% of its
+  value to early users, the plan's expected share is valued at the board's own odds and launch
+  value, netted against the plan's gas over its horizon: ROBUST 1, FARM 32, MARGINAL 91,
+  SKIP 74 — 33 of 198 worth farming at this plan size.
 
-Every factor is quoted to 4 decimals before it is used and the value is rounded once, at the end,
-so the arithmetic on each protocol's dashboard page is the arithmetic that produced the board. No
-protocol name is ever special-cased. Confidence is high when a category has 8 or more tokenised
-peers, medium at 3–7, and low on the global fallback.
+Every contribution is quoted to 4 decimals before it is used and each value is rounded once, at
+the end, so the arithmetic on each protocol's dashboard page — launch terms, odds factors,
+economics — is the arithmetic that produced the board. No protocol name is ever special-cased.
 
 A protocol shown here *records no token* in the snapshot's record; that is not proof it has none.
 An implied value is this entry's own claim from that record — it does not predict whether or when
@@ -52,16 +70,19 @@ a token is issued.
 
 ## The dashboard
 
-`dashboard/` is a hand-written static page (no framework, no network): a sortable, filterable
-board (search, chain, category, watchlist-only), a detail view per protocol at `#/p/<slug>` with
-the valuation worked step by step from named tokenised peers, and a model panel stating the
-formula. Farm plans are generated per protocol from category-aware templates parameterised by its
-chains, category and TVL tier, each step with a dollar cost and a time commitment.
+`dashboard/` is a hand-written static page (no framework, no network): four evidence panels and
+the protocol-accounting ledger above a sortable, filterable board (search, chain, category,
+verdict, watchlist-only; sortable by odds and launch value as well as size), and a detail view
+per protocol at `#/p/<slug>` with the launch value worked term by term, the odds factor by
+factor, the farm economics, the plan, and the category's tokenised peers. Farm plans are
+generated per protocol from category-aware templates parameterised by its chains, category and
+TVL tier, each step with a dollar cost and a time commitment, closing with the economics verdict.
 
 ## Layout
 
 - `main.ts` — the program: snapshot in, board + dashboard + dossier out.
-- `lib/model.ts` — the model: universe, comparables pricing, farm plans, board validation.
+- `lib/model.ts` — the model: universe, the fitted value and odds models with their held-out
+  tests, farm plans and economics, board validation.
 - `vendor/makefun-board.ts` — make.fun's dossier library, vendored unchanged.
 - `dashboard/` — the page: `index.html`, `app.css`, `app.js`; `data.js` is generated beside it.
 - `screenshots/` — the board, a detail view and a filtered view, as the judge sees them.
@@ -70,11 +91,16 @@ chains, category and TVL tier, each step with a dollar cost and a time commitmen
 
 Against the sealed snapshot (758 protocols, as of 2026-11-14):
 
-- Board: **198 rows**, watchlist coverage **40/40**, ranks 1..N, implied values non-increasing.
-- Rank 1: Steakhouse Financial at $444,825,740 implied (global median multiple 0.1689 from 144
-  tokenised peers; its category, Risk Curators, has a single tokenised peer and falls back).
+- Board: **198 rows**, watchlist coverage **40/40**, ranks 1..N, implied values non-increasing,
+  every band bracketing its row's implied value, accounting 416 + 198 + 144 = 758.
+- Rank 1: Veda at $30,386,889 implied (launch value $67,302,080 × token odds 0.4515). The fitted
+  curve compresses the giants a flat multiple overprices: v1's rank 1, Steakhouse Financial,
+  sits at rank 10 here because the odds model gives it only a 16% chance of recording a token.
+- Held-out evidence, computed by the program itself: value miss ×3.38 / ×2.62 against ×4.86
+  flat; odds Brier 0.2004 / 0.2055 against 0.2476 base; band coverage 50% / 54% against the
+  50% claimed.
 - Two consecutive runs of `main.ts` write byte-identical output, `dossier.json` included
-  (1,313,376 bytes, its text 24,688 of the 65,536-byte cap, no file cut).
-- Dashboard source totals 24,422 bytes, so the judge reads it whole; screenshots are
-  332,162 / 323,391 / 310,069 bytes, each within the dimension caps.
+  (1,382,808 bytes, its text 33,620 of the 65,536-byte cap, no file cut).
+- Dashboard source totals 33,620 bytes, so the judge reads it whole; screenshots are
+  343,435 / 337,921 / 329,314 bytes at 1440×1440, each within the caps.
 

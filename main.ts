@@ -1,7 +1,8 @@
 // Token launch radar (token-radar-01): a Node 22 program, standard library only.
 //
 // It reads the sealed snapshot (/input/snapshot.json, or --input <file|dir>), prices every pre-token
-// protocol with the comparables model in lib/model.ts, writes the ranked board to /output/board.json,
+// protocol with the fitted model in lib/model.ts (a held-out-tested value curve times a fitted token-
+// odds model, with a farm-economics verdict per row), writes the ranked board to /output/board.json,
 // writes the dashboard's data file beside the copied page, copies this repository's dashboard/ and
 // screenshots/ into the output, and finishes with /output/dossier.json from the vendored library —
 // the summary the judge reads. The program writes the same bytes on every run: no clock, no random,
@@ -86,8 +87,11 @@ const dossier = buildDossier(out, { text_max_bytes: TEXT_MAX_BYTES, screenshots:
 writeFileSync(join(out, 'dossier.json'), dossier);
 
 const top = board[0]!;
+const keptTerms = radar.value.terms.filter((t) => t.kept).map((t) => t.key).join(', ') || 'none';
 process.stdout.write(
   `token radar: ${snapshot.protocols.length} protocols read, ${snapshot.watchlist.length} on the watchlist, ${board.length} pre-token rows ranked\n` +
-    `token radar: rank 1 is ${top.name} at $${top.implied_value_usd.toLocaleString('en-US')} implied; global median multiple ${radar.global_multiple} from ${radar.global_peer_count} tokenised peers\n` +
+    `token radar: value model on ${radar.value.peers} peers keeps ${keptTerms}; held-out miss x${radar.value.loo_miss} (leave-one-out) / x${radar.value.wf_miss} (walk-forward) against x${radar.value.flat_miss} for the flat median\n` +
+    `token radar: odds model Brier ${radar.odds.brier_loo} leave-one-out against ${radar.odds.brier_base} for the base rate; band held ${(radar.value.band_cover_loo * 100).toFixed(0)}% / ${(radar.value.band_cover_wf * 100).toFixed(0)}% of held-out peers\n` +
+    `token radar: rank 1 is ${top.name} at $${top.implied_value_usd.toLocaleString('en-US')} implied (launch $${top.launch_value_usd.toLocaleString('en-US')} x odds ${top.token_odds}); verdicts ROBUST ${radar.verdict_counts.ROBUST}, FARM ${radar.verdict_counts.FARM}, MARGINAL ${radar.verdict_counts.MARGINAL}, SKIP ${radar.verdict_counts.SKIP}\n` +
     `token radar: wrote board.json, data.js, dashboard/ (${pageFiles.length} files), screenshots/ (${shots.length} images) and dossier.json (${dossier.length} bytes) under ${out}\n`,
 );

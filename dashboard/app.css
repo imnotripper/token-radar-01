@@ -104,9 +104,26 @@ table.board { width: 100%; border-collapse: collapse; font-size: 14px; }
   letter-spacing: 0.04em; border: 1px solid var(--line); color: var(--muted); white-space: nowrap;
 }
 .pill.watch { color: var(--accent); border-color: rgba(62, 242, 165, 0.55); }
-.pill.high { color: var(--accent); }
-.pill.medium { color: var(--sky); }
-.pill.low { color: var(--amber); }
+.pill.v-robust { color: var(--accent); border-color: rgba(62, 242, 165, 0.55); }
+.pill.v-farm { color: var(--sky); border-color: rgba(94, 200, 255, 0.5); }
+.pill.v-marginal { color: var(--amber); border-color: rgba(255, 180, 84, 0.45); }
+.pill.v-skip { color: var(--faint); }
+.board .sub { color: var(--faint); font-size: 12px; margin-top: 2px; }
+.board td.band { color: var(--muted); font-size: 12.5px; }
+
+/* Evidence panels and the accounting ledger */
+.evidence { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; margin-bottom: 14px; }
+@media (max-width: 960px) { .evidence { grid-template-columns: 1fr; } }
+.panel { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 14px 16px; }
+.panel h2 { margin: 0 0 8px; font-size: 15px; letter-spacing: 0.02em; }
+.panel p { margin: 6px 0; color: var(--muted); font-size: 13.5px; }
+.panel p.big { color: var(--accent); font-family: var(--mono); font-size: 13.5px; background: var(--bg); border: 1px solid var(--line-soft); border-radius: 8px; padding: 8px 10px; }
+.panel ul { margin: 6px 0; padding-left: 16px; color: var(--muted); font-size: 13px; }
+.panel ul b { color: var(--ink); font-weight: 600; }
+.ledger { background: var(--panel-2); border: 1px solid var(--line); border-radius: 10px; padding: 12px 16px; margin-bottom: 14px; }
+.ledger h2 { margin: 0 0 6px; font-size: 14px; letter-spacing: 0.02em; }
+.ledger p { margin: 4px 0; color: var(--muted); font-size: 13.5px; }
+.ledger .checks { display: flex; flex-wrap: wrap; gap: 6px 14px; font-family: var(--mono); font-size: 12px; color: var(--accent); }
 
 /* Model panel */
 .model {
@@ -152,6 +169,6 @@ ol.farm li::marker { color: var(--accent); font-family: var(--mono); }
   .masthead h1 { font-size: 23px; }
   main { padding: 14px 12px 6px; }
   .board th, .board td { padding: 7px 7px; }
-  .board .chains { display: none; }
-  .board th:nth-child(4) { display: none; }
+  .board td.band, .board th:nth-child(9) { display: none; }
+  .board .sub { display: none; }
 }
