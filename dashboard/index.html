@@ -1,0 +1,28 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="description" content="A radar for token launches that have not happened: every pre-token protocol in the snapshot, ranked by implied value, with the steps to farm each one.">
+<title>Token Launch Radar: pre-token protocols ranked by implied value</title>
+<link rel="stylesheet" href="app.css">
+</head>
+<body>
+<header class="masthead">
+  <div class="rings" aria-hidden="true"><span></span><span></span><span></span></div>
+  <div class="masthead-text">
+    <h1>Token Launch Radar</h1>
+    <p class="tagline">Every protocol that records no token in the snapshot, ranked by what its launch would be worth.</p>
+    <p class="meta" id="meta">Loading the board&hellip;</p>
+  </div>
+</header>
+<main id="app" aria-busy="true"></main>
+<footer class="foot">
+  <p>Implied values are this radar's own claim, derived only from the snapshot's record. A protocol shown here
+  <em>records no token</em> in that record; that is not proof it has none. Nothing here predicts whether or when
+  a token is issued.</p>
+</footer>
+<script src="../data.js"></script>
+<script src="app.js"></script>
+</body>
+</html>
