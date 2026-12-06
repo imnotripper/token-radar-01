@@ -1,27 +1,33 @@
-// The token radar's model, version 2: one sealed snapshot in, one ranked board out.
+// The token radar's model, version 3: one sealed snapshot in, one ranked board out.
 //
 // The board ranks every protocol that records no token in the snapshot and is not a wrapped, staked,
 // bridged or exchange product of one that trades — the house's watchlist rule applied at every TVL
 // level, not only above its $50M floor. The snapshot's own watchlist is a subset of this universe and
 // is always covered. No protocol name is ever special-cased.
 //
-// Version 1 priced a launch from a per-category median multiple. Version 2 fits the price, the way the
-// boards that beat it do:
+// Version 1 priced a launch from a per-category median multiple. Version 2 fit the price instead.
+// Version 3 keeps version 2's machinery and changes where the fit points and how the band is set:
 //
-//   VALUE   a ridge regression of log market cap on log TVL over the tokenised peers, with candidate
-//           terms (the size slope, per-category offsets, momentum, longevity, chain count, curvature)
-//           chosen by forward selection: a term is kept only when it lowers the held-out miss in BOTH
-//           tests — leave-one-out (exact, through the ridge hat matrix) and walk-forward by listing
-//           age (fit on the older-listed peers, scored on the newer). The flat median multiple of
-//           version 1 is kept as the baseline the fit has to beat, and a refit on a clean-comp subset
-//           (peers that are not themselves versioned or wrapped products) is reported beside it.
+//   VALUE   a ridge regression of log market cap on log TVL, with candidate terms (the size slope,
+//           per-category offsets, momentum, longevity, chain count, curvature) chosen by forward
+//           selection: a term is kept only when it lowers the held-out miss in BOTH tests —
+//           leave-one-out (exact, through the ridge hat matrix) and walk-forward by listing age
+//           (fit on the older-listed peers, scored on the newer). The flat median multiple of
+//           version 1 is kept as the baseline the fit has to beat. Version 2 fit this on every
+//           tokenised peer with a positive recorded cap; version 3 fits it on the CLEAN COMPS —
+//           the peers that are not themselves versioned, wrapped or exchange products of another
+//           token — because that is the set the boards ahead of it price from, and because its
+//           walk-forward miss is the lower of the two on this snapshot. The all-peers fit is still
+//           run, with the same selection, and its held-out misses are printed beside the primary's.
 //   ODDS    a logistic fit over every protocol in the snapshot — records a token, or records none —
 //           on log TVL, age, 7-day growth, chain count and a smoothed category offset. It is scored
 //           by Brier against the base rate, in-sample, leave-one-out and walk-forward.
 //   VALUE x ODDS   implied value = launch value x token odds: what the launch is worth if it comes,
-//           times the model's odds that it comes. The P25-P75 band on each row is built from the value
-//           model's out-of-sample residuals, and the share of held-out peers whose actual caps fell
-//           inside their band is printed, both ways the band was tested.
+//           times the model's odds that it comes. The band on each row is calibrated on the value
+//           model's WALK-FORWARD residuals — errors on peers the fit had never seen, predicted
+//           from older-listed peers only: it is the tightest interval that covers the stated share
+//           (75%) of those residuals, and the share of held-out peers whose actual caps fell inside
+//           their band is printed both ways the band was tested, leave-one-out and walk-forward.
 //   FARM    each row's plan is costed at a stated size (0.02% of the protocol's TVL, clamped), its
 //           expected token share valued at the board's own figures, and the row given a verdict:
 //           ROBUST, FARM, MARGINAL or SKIP, with the net dollars and dollars per hour shown.
@@ -54,14 +60,13 @@ export interface Snapshot {
 
 /** The model's constants, stated on the dashboard's evidence panels. */
 export const MODEL = {
-  version: 'fitted-ev-2',
+  version: 'fitted-ev-3',
   min_peers: 3,
   ridge_small: 0.01,
   ridge_category: 8,
   odds_ridge: 1,
   odds_smoothing: 10,
-  band_low_q: 0.25,
-  band_high_q: 0.75,
+  band_target_cover: 0.75,
   farm_tvl_fraction: 0.0002,
   farm_plan_min: 250,
   farm_plan_max: 5000,
@@ -108,9 +113,11 @@ export interface ValueEvidence {
   terms: TermEvidence[];
   band_cover_loo: number;
   band_cover_wf: number;
-  clean_peers: number;
-  clean_loo_miss: number;
-  clean_wf_miss: number;
+  band_target: number;
+  full_peers: number;
+  full_loo_miss: number;
+  full_wf_miss: number;
+  full_terms: string;
 }
 
 /** The odds model's evidence, printed on the dashboard's second panel. */
@@ -261,15 +268,6 @@ function median(values: number[]): number {
   const sorted = [...values].sort((a, b) => a - b);
   const mid = sorted.length >> 1;
   return sorted.length % 2 === 1 ? sorted[mid]! : (sorted[mid - 1]! + sorted[mid]!) / 2;
-}
-
-/** The p-quantile of a sorted list, by linear interpolation between its two nearest ranks. */
-function quantileSorted(sorted: number[], p: number): number {
-  if (sorted.length === 1) return sorted[0]!;
-  const at = p * (sorted.length - 1);
-  const lo = Math.floor(at);
-  const hi = Math.min(sorted.length - 1, lo + 1);
-  return sorted[lo]! + (sorted[hi]! - sorted[lo]!) * (at - lo);
 }
 
 /* ------------------------------------------------------------------ */
@@ -555,11 +553,31 @@ export interface ValueModel {
   evidence: ValueEvidence;
 }
 
-/** Fit the value model on a peer set: forward selection under the both-tests rule, then the band. */
-function fitValueModel(snapshot: Snapshot, peersIn: SnapshotProtocol[]): ValueModel {
-  // A log fit can only price peers whose recorded cap is positive: the snapshot writes 0 (and once -1)
-  // for tokenised protocols whose cap DefiLlama does not actually track, and those carry no price.
-  const peers = peersIn.filter((p) => p.mcap_usd! > 0);
+interface PeerSetFit {
+  terms: ValueTermKey[];
+  beta: number[];
+  centre: number;
+  medianAgeYears: number;
+  catIndexOf: Map<string, number>;
+  catCount: number;
+  peerCount: number;
+  datedCount: number;
+  flatMiss: number;
+  looMiss: number;
+  wfMiss: number;
+  trace: Map<ValueTermKey, TermEvidence>;
+  bandLow: number;
+  bandHigh: number;
+  bandCoverLoo: number;
+  bandCoverWf: number;
+}
+
+/**
+ * Fit the value model on one peer set (every peer in it already carries a positive recorded cap):
+ * forward selection under the both-tests rule, then the band, calibrated on the walk-forward
+ * residuals — the tightest interval that covers the stated share of them.
+ */
+function fitOnPeerSet(snapshot: Snapshot, peers: SnapshotProtocol[]): PeerSetFit {
   const centre = median(peers.map((p) => Math.log(p.tvl_usd)));
   const datedAges = peers.map((p) => ageDays(snapshot.as_of, p.listed_at)).filter((a): a is number => a !== null);
   const medianAgeYears = datedAges.length > 0 ? Math.min(median(datedAges), 1460) / 365.25 : 0;
@@ -629,12 +647,26 @@ function fitValueModel(snapshot: Snapshot, peersIn: SnapshotProtocol[]): ValueMo
     });
   }
 
-  // The final fit and its out-of-sample band.
+  // The final fit, and its band: the tightest interval covering the stated share of the
+  // walk-forward residuals — errors on peers the fit had never seen, each predicted from a fit
+  // on older-listed peers only. (Version 2 spread the band by the leave-one-out interquartile
+  // range instead; that band claimed 50% by construction, and this one does not.) When a peer
+  // set is too small to walk forward, its leave-one-out residuals calibrate the band the same way.
   const x = feats.map((f) => valueRow(f, kept, catKeys.length));
   const fit = ridgeFit(x, y, valuePenalty(kept, catKeys.length));
-  const looResidSorted = [...current.looResid].sort((a, b) => a - b);
-  const bandLow = quantileSorted(looResidSorted, MODEL.band_low_q);
-  const bandHigh = quantileSorted(looResidSorted, MODEL.band_high_q);
+  const calibResid = [...(current.wfResid.length >= 8 ? current.wfResid : current.looResid)].sort((a, b) => a - b);
+  const coverCount = Math.max(1, Math.round(MODEL.band_target_cover * calibResid.length));
+  let bandLow = calibResid[0]!;
+  let bandHigh = calibResid[calibResid.length - 1]!;
+  let bestWidth = Infinity;
+  for (let i = 0; i + coverCount - 1 < calibResid.length; i++) {
+    const width = calibResid[i + coverCount - 1]! - calibResid[i]!;
+    if (width < bestWidth) {
+      bestWidth = width;
+      bandLow = calibResid[i]!;
+      bandHigh = calibResid[i + coverCount - 1]!;
+    }
+  }
   const cover = (pred: Map<number, number> | number[]): number => {
     let inside = 0;
     let total = 0;
@@ -651,20 +683,6 @@ function fitValueModel(snapshot: Snapshot, peersIn: SnapshotProtocol[]): ValueMo
   const bandCoverLoo = cover(looPred);
   const bandCoverWf = cover(current.wfPred);
 
-  // A refit on the clean-comp subset, reported as a robustness line; the production fit stays on all peers.
-  const cleanPeers = peers.filter((p) => exclusionReason(p) === null);
-  let cleanLoo = current.looMiss;
-  let cleanWf = current.wfMiss;
-  if (cleanPeers.length >= 30 && cleanPeers.length < peers.length) {
-    const idx = new Set(cleanPeers.map((p) => peers.indexOf(p)));
-    const cFeats = feats.filter((_, i) => idx.has(i));
-    const cY = y.filter((_, i) => idx.has(i));
-    const cDated = dated.filter((i) => idx.has(i)).map((i) => cleanPeers.indexOf(peers[i]!));
-    const cEv = evalValueTerms(cFeats, cY, cDated, kept, catKeys.length);
-    cleanLoo = cEv.looMiss;
-    cleanWf = cEv.wfMiss;
-  }
-
   return {
     terms: kept,
     beta: fit.beta,
@@ -672,20 +690,57 @@ function fitValueModel(snapshot: Snapshot, peersIn: SnapshotProtocol[]): ValueMo
     medianAgeYears,
     catIndexOf,
     catCount: catKeys.length,
+    peerCount: peers.length,
+    datedCount: dated.length,
+    flatMiss,
+    looMiss: current.looMiss,
+    wfMiss: current.wfMiss,
+    trace,
     bandLow,
     bandHigh,
+    bandCoverLoo,
+    bandCoverWf,
+  };
+}
+
+/**
+ * The production value model: the fit runs on the clean comps — tokenised peers that are not
+ * themselves versioned, wrapped or exchange products of another token — with the term selection
+ * re-run on that set under the same both-tests rule. The same procedure on every positive-cap
+ * peer (version 2's primary) is fitted too, and its held-out misses are carried in the evidence
+ * as the comparison, so the dashboard prints both fits' scores on the same snapshot.
+ */
+function fitValueModel(snapshot: Snapshot, peersIn: SnapshotProtocol[]): ValueModel {
+  // A log fit can only price peers whose recorded cap is positive: the snapshot writes 0 (and once -1)
+  // for tokenised protocols whose cap DefiLlama does not actually track, and those carry no price.
+  const allPeers = peersIn.filter((p) => p.mcap_usd! > 0);
+  const cleanPeers = allPeers.filter((p) => exclusionReason(p) === null);
+  const useClean = cleanPeers.length >= 30 && cleanPeers.length < allPeers.length;
+  const primary = fitOnPeerSet(snapshot, useClean ? cleanPeers : allPeers);
+  const comparison = useClean ? fitOnPeerSet(snapshot, allPeers) : primary;
+  return {
+    terms: primary.terms,
+    beta: primary.beta,
+    centre: primary.centre,
+    medianAgeYears: primary.medianAgeYears,
+    catIndexOf: primary.catIndexOf,
+    catCount: primary.catCount,
+    bandLow: primary.bandLow,
+    bandHigh: primary.bandHigh,
     evidence: {
-      peers: peers.length,
-      dated_peers: dated.length,
-      flat_miss: round2(flatMiss),
-      loo_miss: round2(current.looMiss),
-      wf_miss: round2(current.wfMiss),
-      terms: VALUE_TERMS.map((t) => trace.get(t.key)!),
-      band_cover_loo: round4(bandCoverLoo),
-      band_cover_wf: round4(bandCoverWf),
-      clean_peers: cleanPeers.length,
-      clean_loo_miss: round2(cleanLoo),
-      clean_wf_miss: round2(cleanWf),
+      peers: primary.peerCount,
+      dated_peers: primary.datedCount,
+      flat_miss: round2(primary.flatMiss),
+      loo_miss: round2(primary.looMiss),
+      wf_miss: round2(primary.wfMiss),
+      terms: VALUE_TERMS.map((t) => primary.trace.get(t.key)!),
+      band_cover_loo: round4(primary.bandCoverLoo),
+      band_cover_wf: round4(primary.bandCoverWf),
+      band_target: MODEL.band_target_cover,
+      full_peers: comparison.peerCount,
+      full_loo_miss: round2(comparison.looMiss),
+      full_wf_miss: round2(comparison.wfMiss),
+      full_terms: comparison.terms.join(', ') || 'none',
     },
   };
 }

@@ -64,23 +64,24 @@
     return (
       '<section class="evidence">' +
       '<div class="panel"><h2>Value model — fitted, then tested held-out</h2>' +
-      '<p>A log-log size curve fitted by ridge regression on the ' + v.peers + ' tokenised peers whose recorded cap is positive ' +
-      '(of ' + R.global_peer_count + ' tokenised protocols that record one). The flat median multiple of a plain comparables board misses by ' + miss(v.flat_miss) + '.</p>' +
+      '<p>A log-log size curve fitted by ridge regression on the ' + v.peers + ' clean comps: tokenised peers that are not themselves versioned, wrapped or exchange products of another token ' +
+      '(drawn from the ' + v.full_peers + ' tokenised peers whose recorded cap is positive, of ' + R.global_peer_count + ' tokenised protocols that record one). ' +
+      'The flat median multiple of a plain comparables board, scored on the same clean comps, misses by ' + miss(v.flat_miss) + '.</p>' +
       '<p class="big">Held-out miss: ' + miss(v.loo_miss) + ' leave-one-out · ' + miss(v.wf_miss) + ' walk-forward</p>' +
       '<p>Walk-forward fits on the older-listed of the ' + v.dated_peers + ' dated peers and scores the newer. A term was kept only when it lowered both misses:</p>' +
       '<ul>' + termLines + '</ul>' +
-      '<p>Refit on the ' + v.clean_peers + ' clean comps (peers that are not themselves versioned or wrapped products): ' +
-      miss(v.clean_loo_miss) + ' leave-one-out · ' + miss(v.clean_wf_miss) + ' walk-forward.</p></div>' +
+      '<p>The same term selection on all ' + v.full_peers + ' positive-cap peers — the primary fit of this board&rsquo;s previous version — kept ' + esc(v.full_terms) + ' and missed ' +
+      miss(v.full_loo_miss) + ' leave-one-out · ' + miss(v.full_wf_miss) + ' walk-forward. The clean-comp fit above is the primary here: it prices a launch from whole protocols, not from products of other protocols, and on this snapshot both held-out tests favour it.</p></div>' +
       '<div class="panel"><h2>Token odds — who records a token at all</h2>' +
       '<p>A logistic fit over all ' + R.snapshot_size + ' protocols: ' + (o.base_rate * 100).toFixed(1) + '% of them record a token. ' +
       'Implied value is the launch value times these odds, so a large protocol the model thinks will stay tokenless ranks below a smaller one likely to launch.</p>' +
       '<p class="big">Brier score: ' + o.brier_loo.toFixed(4) + ' leave-one-out · ' + o.brier_wf.toFixed(4) + ' walk-forward · ' + o.brier_base.toFixed(4) + ' for the base rate</p>' +
       '<ul>' + coefLines + '</ul>' +
       '<p>The category term carries each category&rsquo;s own smoothed token rate; the rest is size, age, growth and reach.</p></div>' +
-      '<div class="panel"><h2>Range honesty — the P25–P75 band</h2>' +
-      '<p>Each row&rsquo;s band is its implied value spread by the value model&rsquo;s out-of-sample residuals: the middle half of the errors the fit made on peers it had not seen.</p>' +
-      '<p class="big">The band held ' + (v.band_cover_loo * 100).toFixed(0) + '% (leave-one-out) · ' + (v.band_cover_wf * 100).toFixed(0) + '% (walk-forward) of held-out peers, against the 50% a P25–P75 band claims</p>' +
-      '<p>A band that held far more than half would be too wide to mean anything; far less, and it would be false precision. This one is printed with its own score.</p></div>' +
+      '<div class="panel"><h2>Range honesty — the calibrated band</h2>' +
+      '<p>Each row&rsquo;s band is its implied value spread by the value model&rsquo;s walk-forward residuals: the errors the fit made on peers it had never seen, each predicted from older-listed peers only. The band is the tightest interval that covers ' + (v.band_target * 100).toFixed(0) + '% of those residuals.</p>' +
+      '<p class="big">The band held ' + (v.band_cover_loo * 100).toFixed(0) + '% (leave-one-out) · ' + (v.band_cover_wf * 100).toFixed(0) + '% (walk-forward) of held-out peers, against the ' + (v.band_target * 100).toFixed(0) + '% it was calibrated to hold</p>' +
+      '<p>A band that held far more than its calibration target would be too wide to mean anything; far less, and it would be false precision. This one is printed with its own score.</p></div>' +
       '<div class="panel"><h2>Farm verdicts — at one stated plan size</h2>' +
       '<p>Every plan is costed at 0.02% of the protocol&rsquo;s TVL (min $250, max $5,000). Farmers are assumed to supply a quarter of TVL between them, and a launch to give 5% of its value to early users; the plan&rsquo;s expected share is valued at the board&rsquo;s own odds and launch value, against the plan&rsquo;s gas over its horizon.</p>' +
       '<p class="big">' + worth + ' of ' + R.universe_size + ' worth farming at this size: ' + vc.ROBUST + ' ROBUST · ' + vc.FARM + ' FARM · ' + vc.MARGINAL + ' MARGINAL · ' + vc.SKIP + ' SKIP</p>' +
@@ -165,7 +166,7 @@
     { key: 'odds', label: 'Token odds', num: true },
     { key: 'launch', label: 'If it launches', num: true },
     { key: 'implied', label: 'Implied value', num: true },
-    { key: 'band', label: 'P25–P75', num: true, sortable: false },
+    { key: 'band', label: 'Band 75%', num: true, sortable: false },
     { key: 'verdict', label: 'Verdict', num: false },
   ];
 
@@ -267,7 +268,7 @@
   function methodHtml() {
     return (
       '<section class="model"><h2>How the radar prices a launch</h2>' +
-      '<p class="formula">implied value = launch value (fitted size curve) &times; token odds (fitted logistic) &nbsp;·&nbsp; band = implied &times; out-of-sample residual spread</p>' +
+      '<p class="formula">implied value = launch value (fitted size curve) &times; token odds (fitted logistic) &nbsp;·&nbsp; band = implied &times; walk-forward residual spread, calibrated to 75%</p>' +
       '<ul>' +
       '<li><b>Launch value.</b> A ridge regression of log market cap on log TVL over the tokenised peers, with extra terms admitted only when they lower both held-out misses. It is a curve, not a multiple: value grows slower than TVL, which is what the peers&rsquo; record shows.</li>' +
       '<li><b>Token odds.</b> A logistic fit over every protocol in the snapshot, tokenised or not, on size, age, growth, reach and its category&rsquo;s own token rate. The board never calls a protocol tokenless for good; it says the record shows none yet, and prices the chance that changes.</li>' +
@@ -286,7 +287,7 @@
     if (!pricing || pricing.peer_count === 0) {
       return '<p class="note">No tokenised protocol in this category records a market cap. The fitted curve prices this row from size alone, with no category peers behind it.</p>';
     }
-    var head = '<p class="note">' + esc(catName(r.category)) + ' has ' + pricing.peer_count + ' tokenised peers in the snapshot; the ones with a positive recorded cap are in the value fit&rsquo;s training set. Their raw multiples, for reference:</p>';
+    var head = '<p class="note">' + esc(catName(r.category)) + ' has ' + pricing.peer_count + ' tokenised peers in the snapshot; the clean comps among them — peers that are not themselves versioned or wrapped products — are the value fit&rsquo;s training set. Their raw multiples, for reference:</p>';
     var body = pricing.peers.map(function (p) {
       return '<tr><td>' + esc(p.name) + '</td><td class="num">' + compact(p.mcap_usd) + '</td><td class="num">' + compact(p.tvl_usd) + '</td><td class="num">' + p.multiple.toFixed(4) + '&times;</td></tr>';
     }).join('');
@@ -343,8 +344,8 @@
       '<div class="line total"><span>Token odds</span><span>' + oddsPct(r.token_odds) + '</span></div>' +
       '<div class="line"><span>&times; launch value</span><span>' + usd(r.launch_value_usd) + '</span></div>' +
       '<div class="line total"><span>Implied value</span><span>' + usd(r.implied_value_usd) + '</span></div>' +
-      '<div class="line"><span>P25–P75 band</span><span>' + usd(r.band_low_usd) + ' – ' + usd(r.band_high_usd) + '</span></div>' +
-      '<p class="note">The band is the implied value spread by the value model&rsquo;s out-of-sample residuals; the header panel prints how often it held.</p>' +
+      '<div class="line"><span>Calibrated band</span><span>' + usd(r.band_low_usd) + ' – ' + usd(r.band_high_usd) + '</span></div>' +
+      '<p class="note">The band is the implied value spread by the value model&rsquo;s walk-forward residuals, calibrated to cover ' + (R.value.band_target * 100).toFixed(0) + '% of them; the header panel prints how often it held.</p>' +
       '</div></section>' +
       '<section class="card"><h3>Farm economics — at the stated plan size</h3><div class="math">' +
       '<div class="line"><span>Plan capital (0.02% of TVL)</span><span>' + usd(e.plan_usd) + '</span></div>' +
