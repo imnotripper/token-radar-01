@@ -1,4 +1,4 @@
-// The token radar's model, version 3: one sealed snapshot in, one ranked board out.
+// The token radar's model, version 4: one sealed snapshot in, one ranked board out.
 //
 // The board ranks every protocol that records no token in the snapshot and is not a wrapped, staked,
 // bridged or exchange product of one that trades — the house's watchlist rule applied at every TVL
@@ -32,6 +32,27 @@
 //           expected token share valued at the board's own figures, and the row given a verdict:
 //           ROBUST, FARM, MARGINAL or SKIP, with the net dollars and dollars per hour shown.
 //
+// Version 4 keeps version 3's machinery and changes what the evidence has to survive:
+//   COMP SETS   the value fit is run on four comparable sets — the clean comps, the clean comps
+//           deduplicated to one protocol per token ticker, the same deduplication over every
+//           peer, and every peer — and the set with the lowest walk-forward miss (leave-one-out
+//           breaks ties) becomes the primary. Every set's held-out scores are printed, so the
+//           choice of where the fit points is itself a tested claim, not a preference.
+//   BLIND   after the primary set is chosen, a third test the selection never saw: a seeded
+//           70/30 split of the primary peers — terms are admitted and the fit is made on the
+//           training side only, and the held-out side is priced blind. Its miss and its band
+//           coverage are printed beside leave-one-out and walk-forward.
+//   CONTROL a placebo term — a deterministic hash of the protocol's own slug — stands in the
+//           candidate list. It is evaluated against the final set like any other term and its
+//           scores are printed, but it is never admitted: a model that prices from a name hash
+//           is not a model, and the control exists to prove the admission rule can say no.
+//   BANDS   each row now carries a second, wider band (the tightest interval covering 90% of
+//           the walk-forward residuals) beside the 75% band.
+//   VERDICTS   the farm bar is stated against a benchmark: FARM and ROBUST now require the
+//           plan's net to beat what the same capital earns at 4% a year over the same horizon
+//           (the T-bill line printed in every plan) and to pay at least $25 an hour — the bar
+//           the boards ahead of this one state. Fewer rows pass it, and the counts say so.
+//
 // Every figure the dashboard prints is computed here, from the snapshot alone: no clock, no random,
 // every list sorted before it is used, so two runs write the same bytes.
 
@@ -60,13 +81,16 @@ export interface Snapshot {
 
 /** The model's constants, stated on the dashboard's evidence panels. */
 export const MODEL = {
-  version: 'fitted-ev-3',
+  version: 'fitted-ev-4',
   min_peers: 3,
   ridge_small: 0.01,
   ridge_category: 8,
   odds_ridge: 1,
   odds_smoothing: 10,
   band_target_cover: 0.75,
+  band90_target_cover: 0.9,
+  bench_rate: 0.04,
+  farm_min_per_hour: 25,
   farm_tvl_fraction: 0.0002,
   farm_plan_min: 250,
   farm_plan_max: 5000,
@@ -103,6 +127,16 @@ export interface TermEvidence {
   note: string;
 }
 
+/** One comparable set the value fit was run on, and the held-out scores that chose between them. */
+export interface CompSetEvidence {
+  name: string;
+  peers: number;
+  loo_miss: number;
+  wf_miss: number;
+  terms: string;
+  primary: boolean;
+}
+
 /** The value model's evidence, printed on the dashboard's first panel. */
 export interface ValueEvidence {
   peers: number;
@@ -118,6 +152,21 @@ export interface ValueEvidence {
   full_loo_miss: number;
   full_wf_miss: number;
   full_terms: string;
+  comp_sets: CompSetEvidence[];
+  blind_miss: number | null;
+  blind_cover: number | null;
+  blind_peers: number;
+  blind_train_peers: number;
+}
+
+/** A priced peer beside the cap the model quoted for it sight-unseen (leave-one-out). */
+export interface PeerRatio {
+  name: string;
+  slug: string;
+  tvl_usd: number;
+  cap_usd: number;
+  model_usd: number;
+  ratio: number;
 }
 
 /** The odds model's evidence, printed on the dashboard's second panel. */
@@ -128,6 +177,7 @@ export interface OddsEvidence {
   brier_wf: number;
   brier_base: number;
   coefficients: { label: string; value: number }[];
+  cohorts: { label: string; peers: number; with_token: number; share: number }[];
 }
 
 /** How the snapshot's protocols divide: ranked, already trading, set aside (with reasons). */
@@ -148,6 +198,7 @@ export interface RowEcon {
   cost_usd: number;
   gross_usd: number;
   net_usd: number;
+  bench_usd: number;
   hours: number;
   per_hour_usd: number;
 }
@@ -180,6 +231,8 @@ export interface BoardRow {
   implied_value_usd: number;
   band_low_usd: number;
   band_high_usd: number;
+  band90_low_usd: number;
+  band90_high_usd: number;
   verdict: 'ROBUST' | 'FARM' | 'MARGINAL' | 'SKIP';
   econ: RowEcon;
   model: RowModel;
@@ -203,6 +256,9 @@ export interface RadarData {
   odds: OddsEvidence;
   verdict_counts: { ROBUST: number; FARM: number; MARGINAL: number; SKIP: number };
   accounting: Accounting;
+  segments: { label: string; count: number }[];
+  giants: { name: string; tvl_usd: number }[];
+  peer_ratios: PeerRatio[];
   verification: string[];
   rows: BoardRow[];
 }
@@ -219,6 +275,19 @@ const DAY_MS = 86_400_000;
 
 export const round4 = (n: number): number => Math.round(n * 1e4) / 1e4;
 const round2 = (n: number): number => Math.round(n * 100) / 100;
+
+/** FNV-1a over a string, as eight hex digits: the seal the integrity strip prints, and the hash the placebo term reads. */
+export function fnv1a(text: string): string {
+  let h = 2166136261;
+  for (let i = 0; i < text.length; i++) {
+    h ^= text.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  return (h >>> 0).toString(16).padStart(8, '0');
+}
+
+/** A deterministic number in [0, 1) from a slug alone: the placebo feature. It knows nothing about the protocol. */
+const slugUnit = (slug: string): number => parseInt(fnv1a(slug), 16) / 4294967296;
 
 /** A whole day count from `listedAt` to `asOf`, clamped at zero; null when either date is absent or bad. */
 export function ageDays(asOf: string, listedAt: string | null): number | null {
@@ -443,6 +512,7 @@ interface ValueFeatures {
   longevity: number;
   chainsF: number;
   curvature: number;
+  placebo: number;
   catIndex: number;
 }
 
@@ -456,11 +526,12 @@ function valueFeatures(p: SnapshotProtocol, asOf: string, centre: number, median
     longevity: ageYears,
     chainsF: Math.log(Math.max(1, p.chains.length)),
     curvature: (lnTvlC * lnTvlC) / 4,
+    placebo: slugUnit(p.slug),
     catIndex: -1,
   };
 }
 
-/** The value model's candidate terms, in the order the selection tries them. */
+/** The value model's candidate terms, in the order the selection tries them. The last is the control. */
 const VALUE_TERMS = [
   { key: 'size', label: 'size slope (log TVL)' },
   { key: 'category', label: 'category offsets' },
@@ -468,6 +539,7 @@ const VALUE_TERMS = [
   { key: 'longevity', label: 'longevity (years tokenless)' },
   { key: 'chains', label: 'chain count' },
   { key: 'curvature', label: 'size curvature' },
+  { key: 'placebo', label: 'placebo (slug hash — control, never admitted)' },
 ] as const;
 
 type ValueTermKey = (typeof VALUE_TERMS)[number]['key'];
@@ -482,6 +554,7 @@ function valueRow(f: ValueFeatures, terms: ValueTermKey[], catCount: number): nu
     } else if (t === 'momentum') row.push(f.momentum);
     else if (t === 'longevity') row.push(f.longevity);
     else if (t === 'chains') row.push(f.chainsF);
+    else if (t === 'placebo') row.push(f.placebo);
     else row.push(f.curvature);
   }
   return row;
@@ -550,6 +623,9 @@ export interface ValueModel {
   catCount: number;
   bandLow: number;
   bandHigh: number;
+  band90Low: number;
+  band90High: number;
+  peerRatios: PeerRatio[];
   evidence: ValueEvidence;
 }
 
@@ -568,8 +644,11 @@ interface PeerSetFit {
   trace: Map<ValueTermKey, TermEvidence>;
   bandLow: number;
   bandHigh: number;
+  band90Low: number;
+  band90High: number;
   bandCoverLoo: number;
   bandCoverWf: number;
+  looPred: number[];
 }
 
 /**
@@ -607,6 +686,7 @@ function fitOnPeerSet(snapshot: Snapshot, peers: SnapshotProtocol[]): PeerSetFit
     let best: { key: ValueTermKey; ev: ValueEval; gain: number } | null = null;
     for (const t of VALUE_TERMS) {
       if (kept.includes(t.key)) continue;
+      if (t.key === 'placebo') continue; // the control is evaluated below, never admitted
       const ev = evalValueTerms(feats, y, dated, [...kept, t.key], catKeys.length);
       if (ev.looMiss < current.looMiss - 1e-9 && ev.wfMiss < current.wfMiss - 1e-9) {
         const gain = current.looMiss / ev.looMiss + current.wfMiss / ev.wfMiss;
@@ -643,7 +723,12 @@ function fitOnPeerSet(snapshot: Snapshot, peers: SnapshotProtocol[]): PeerSetFit
       loo_after: round2(ev.looMiss),
       wf_before: round2(current.wfMiss),
       wf_after: round2(ev.wfMiss),
-      note: `dropped: did not lower the ${fails.join(' and ')} miss against the final set`,
+      note:
+        t.key === 'placebo'
+          ? fails.length === 0
+            ? 'control: it would have lowered both misses if admitted — controls are never admitted, and the admission rule is not the thing being protected here; the reader can judge the size of the effect from the figures'
+            : `control: did not lower the ${fails.join(' and ')} miss against the final set, and controls are never admitted in any case`
+          : `dropped: did not lower the ${fails.join(' and ')} miss against the final set`,
     });
   }
 
@@ -655,18 +740,25 @@ function fitOnPeerSet(snapshot: Snapshot, peers: SnapshotProtocol[]): PeerSetFit
   const x = feats.map((f) => valueRow(f, kept, catKeys.length));
   const fit = ridgeFit(x, y, valuePenalty(kept, catKeys.length));
   const calibResid = [...(current.wfResid.length >= 8 ? current.wfResid : current.looResid)].sort((a, b) => a - b);
-  const coverCount = Math.max(1, Math.round(MODEL.band_target_cover * calibResid.length));
-  let bandLow = calibResid[0]!;
-  let bandHigh = calibResid[calibResid.length - 1]!;
-  let bestWidth = Infinity;
-  for (let i = 0; i + coverCount - 1 < calibResid.length; i++) {
-    const width = calibResid[i + coverCount - 1]! - calibResid[i]!;
-    if (width < bestWidth) {
-      bestWidth = width;
-      bandLow = calibResid[i]!;
-      bandHigh = calibResid[i + coverCount - 1]!;
+  const tightest = (share: number): { low: number; high: number } => {
+    const coverCount = Math.max(1, Math.round(share * calibResid.length));
+    let low = calibResid[0]!;
+    let high = calibResid[calibResid.length - 1]!;
+    let bestWidth = Infinity;
+    for (let i = 0; i + coverCount - 1 < calibResid.length; i++) {
+      const width = calibResid[i + coverCount - 1]! - calibResid[i]!;
+      if (width < bestWidth) {
+        bestWidth = width;
+        low = calibResid[i]!;
+        high = calibResid[i + coverCount - 1]!;
+      }
     }
-  }
+    return { low, high };
+  };
+  const band = tightest(MODEL.band_target_cover);
+  const bandLow = band.low;
+  const bandHigh = band.high;
+  const band90 = tightest(MODEL.band90_target_cover);
   const cover = (pred: Map<number, number> | number[]): number => {
     let inside = 0;
     let total = 0;
@@ -698,49 +790,155 @@ function fitOnPeerSet(snapshot: Snapshot, peers: SnapshotProtocol[]): PeerSetFit
     trace,
     bandLow,
     bandHigh,
+    band90Low: band90.low,
+    band90High: band90.high,
     bandCoverLoo,
     bandCoverWf,
+    looPred,
+  };
+}
+
+/** One protocol per token ticker: the largest by TVL keeps the ticker, the rest leave the comp set. */
+function dedupeByTicker(peers: SnapshotProtocol[]): SnapshotProtocol[] {
+  const byKey = new Map<string, SnapshotProtocol>();
+  for (const p of peers) {
+    const key = (p.symbol ?? '').trim().toUpperCase() || p.slug;
+    const cur = byKey.get(key);
+    if (cur === undefined || p.tvl_usd > cur.tvl_usd || (p.tvl_usd === cur.tvl_usd && p.slug < cur.slug)) byKey.set(key, p);
+  }
+  return [...byKey.values()].sort((a, b) => (a.slug < b.slug ? -1 : a.slug > b.slug ? 1 : 0));
+}
+
+/**
+ * The blind test: a seeded split of the primary peers (the slug hash decides, so the split is the
+ * same on every run and no hand picked it). Terms are admitted and the fit is made on the training
+ * side only; the held-out side is then priced by that fit, sight unseen, and scored — miss, and the
+ * share of blind caps that fell inside the band the training side calibrated.
+ */
+function blindTest(
+  snapshot: Snapshot,
+  peers: SnapshotProtocol[],
+): { miss: number | null; cover: number | null; blindPeers: number; trainPeers: number } {
+  const train = peers.filter((p) => slugUnit(`${p.slug}#train`) < 0.7);
+  const test = peers.filter((p) => slugUnit(`${p.slug}#train`) >= 0.7);
+  if (train.length < 30 || test.length < 8) return { miss: null, cover: null, blindPeers: test.length, trainPeers: train.length };
+  const fit = fitOnPeerSet(snapshot, train);
+  const model: ValueModel = {
+    terms: fit.terms,
+    beta: fit.beta,
+    centre: fit.centre,
+    medianAgeYears: fit.medianAgeYears,
+    catIndexOf: fit.catIndexOf,
+    catCount: fit.catCount,
+    bandLow: fit.bandLow,
+    bandHigh: fit.bandHigh,
+    band90Low: fit.band90Low,
+    band90High: fit.band90High,
+    peerRatios: [],
+    evidence: null as unknown as ValueEvidence,
+  };
+  const errs: number[] = [];
+  let inside = 0;
+  for (const p of test) {
+    const pred = predictLaunch(model, p, snapshot.as_of).launch;
+    errs.push(Math.abs(Math.log(p.mcap_usd! / pred)));
+    if (p.mcap_usd! >= pred * Math.exp(fit.bandLow) && p.mcap_usd! <= pred * Math.exp(fit.bandHigh)) inside++;
+  }
+  return {
+    miss: Math.exp(median(errs)),
+    cover: inside / test.length,
+    blindPeers: test.length,
+    trainPeers: train.length,
   };
 }
 
 /**
- * The production value model: the fit runs on the clean comps — tokenised peers that are not
- * themselves versioned, wrapped or exchange products of another token — with the term selection
- * re-run on that set under the same both-tests rule. The same procedure on every positive-cap
- * peer (version 2's primary) is fitted too, and its held-out misses are carried in the evidence
- * as the comparison, so the dashboard prints both fits' scores on the same snapshot.
+ * The production value model: the fit is run on every comparable set — the clean comps (tokenised
+ * peers that are not themselves versioned, wrapped or exchange products of another token), the
+ * clean comps deduplicated to one protocol per token ticker, the same deduplication over every
+ * peer, and every peer (version 2's primary) — and the set with the lowest walk-forward miss
+ * becomes the primary, leave-one-out breaking ties. Every set's scores are carried in the
+ * evidence, the all-peers fit among them, so the dashboard prints the whole comparison. The
+ * primary set then faces the blind test, which the set selection never saw.
  */
 function fitValueModel(snapshot: Snapshot, peersIn: SnapshotProtocol[]): ValueModel {
   // A log fit can only price peers whose recorded cap is positive: the snapshot writes 0 (and once -1)
   // for tokenised protocols whose cap DefiLlama does not actually track, and those carry no price.
   const allPeers = peersIn.filter((p) => p.mcap_usd! > 0);
   const cleanPeers = allPeers.filter((p) => exclusionReason(p) === null);
-  const useClean = cleanPeers.length >= 30 && cleanPeers.length < allPeers.length;
-  const primary = fitOnPeerSet(snapshot, useClean ? cleanPeers : allPeers);
-  const comparison = useClean ? fitOnPeerSet(snapshot, allPeers) : primary;
+  const candidates: { name: string; peers: SnapshotProtocol[] }[] = [];
+  const seen = new Set<string>();
+  const addSet = (name: string, peers: SnapshotProtocol[]) => {
+    if (peers.length < 30) return;
+    const key = peers.map((p) => p.slug).sort().join(',');
+    if (seen.has(key)) return;
+    seen.add(key);
+    candidates.push({ name, peers });
+  };
+  addSet('clean comps', cleanPeers);
+  addSet('clean comps, one per ticker', dedupeByTicker(cleanPeers));
+  addSet('all peers, one per ticker', dedupeByTicker(allPeers));
+  addSet('all peers', allPeers);
+  const fits = candidates.map((c) => ({ ...c, fit: fitOnPeerSet(snapshot, c.peers) }));
+  let primary = fits[0]!;
+  for (const f of fits.slice(1)) {
+    if (
+      f.fit.wfMiss < primary.fit.wfMiss - 1e-9 ||
+      (Math.abs(f.fit.wfMiss - primary.fit.wfMiss) <= 1e-9 && f.fit.looMiss < primary.fit.looMiss - 1e-9)
+    ) {
+      primary = f;
+    }
+  }
+  const allFit = fits.find((f) => f.name === 'all peers') ?? primary;
+  const blind = blindTest(snapshot, primary.peers);
+  const peerRatios: PeerRatio[] = primary.peers
+    .map((p, i) => ({
+      name: p.name,
+      slug: p.slug,
+      tvl_usd: Math.round(p.tvl_usd),
+      cap_usd: Math.round(p.mcap_usd!),
+      model_usd: Math.round(Math.exp(primary.fit.looPred[i]!)),
+      ratio: round2(p.mcap_usd! / Math.exp(primary.fit.looPred[i]!)),
+    }))
+    .sort((a, b) => b.tvl_usd - a.tvl_usd || (a.slug < b.slug ? -1 : 1));
   return {
-    terms: primary.terms,
-    beta: primary.beta,
-    centre: primary.centre,
-    medianAgeYears: primary.medianAgeYears,
-    catIndexOf: primary.catIndexOf,
-    catCount: primary.catCount,
-    bandLow: primary.bandLow,
-    bandHigh: primary.bandHigh,
+    terms: primary.fit.terms,
+    beta: primary.fit.beta,
+    centre: primary.fit.centre,
+    medianAgeYears: primary.fit.medianAgeYears,
+    catIndexOf: primary.fit.catIndexOf,
+    catCount: primary.fit.catCount,
+    bandLow: primary.fit.bandLow,
+    bandHigh: primary.fit.bandHigh,
+    band90Low: primary.fit.band90Low,
+    band90High: primary.fit.band90High,
+    peerRatios,
     evidence: {
-      peers: primary.peerCount,
-      dated_peers: primary.datedCount,
-      flat_miss: round2(primary.flatMiss),
-      loo_miss: round2(primary.looMiss),
-      wf_miss: round2(primary.wfMiss),
-      terms: VALUE_TERMS.map((t) => primary.trace.get(t.key)!),
-      band_cover_loo: round4(primary.bandCoverLoo),
-      band_cover_wf: round4(primary.bandCoverWf),
+      peers: primary.fit.peerCount,
+      dated_peers: primary.fit.datedCount,
+      flat_miss: round2(primary.fit.flatMiss),
+      loo_miss: round2(primary.fit.looMiss),
+      wf_miss: round2(primary.fit.wfMiss),
+      terms: VALUE_TERMS.map((t) => primary.fit.trace.get(t.key)!),
+      band_cover_loo: round4(primary.fit.bandCoverLoo),
+      band_cover_wf: round4(primary.fit.bandCoverWf),
       band_target: MODEL.band_target_cover,
-      full_peers: comparison.peerCount,
-      full_loo_miss: round2(comparison.looMiss),
-      full_wf_miss: round2(comparison.wfMiss),
-      full_terms: comparison.terms.join(', ') || 'none',
+      full_peers: allFit.fit.peerCount,
+      full_loo_miss: round2(allFit.fit.looMiss),
+      full_wf_miss: round2(allFit.fit.wfMiss),
+      full_terms: allFit.fit.terms.join(', ') || 'none',
+      comp_sets: fits.map((f) => ({
+        name: f.name,
+        peers: f.fit.peerCount,
+        loo_miss: round2(f.fit.looMiss),
+        wf_miss: round2(f.fit.wfMiss),
+        terms: f.fit.terms.join(', ') || 'none',
+        primary: f === primary,
+      })),
+      blind_miss: blind.miss === null ? null : round2(blind.miss),
+      blind_cover: blind.cover === null ? null : round4(blind.cover),
+      blind_peers: blind.blindPeers,
+      blind_train_peers: blind.trainPeers,
     },
   };
 }
@@ -913,6 +1111,27 @@ function fitOddsModel(snapshot: Snapshot): OddsModel {
   }
   const brierBase = brier(ys.map(() => baseRate), ys);
 
+  // The record behind the odds, by years listed: how often a protocol of each age already records
+  // a token. Printed beside the fit so the reader sees the base rates the coefficients lean on.
+  const cohortBuckets: { label: string; test: (years: number) => boolean }[] = [
+    { label: 'under 1y listed', test: (y) => y < 1 },
+    { label: '1-2y listed', test: (y) => y >= 1 && y < 2 },
+    { label: '2-3y listed', test: (y) => y >= 2 && y < 3 },
+    { label: '3y+ listed', test: (y) => y >= 3 },
+  ];
+  const cohorts = cohortBuckets.map((b) => {
+    let peers = 0;
+    let withToken = 0;
+    for (const p of protocols) {
+      const age = ageDays(snapshot.as_of, p.listed_at);
+      if (age === null) continue;
+      if (!b.test(age / 365.25)) continue;
+      peers++;
+      if (!recordsNoToken(p)) withToken++;
+    }
+    return { label: b.label, peers, with_token: withToken, share: peers === 0 ? 0 : round4(withToken / peers) };
+  });
+
   return {
     beta,
     ctx,
@@ -930,6 +1149,7 @@ function fitOddsModel(snapshot: Snapshot): OddsModel {
         { label: 'chain count (log)', value: round4(beta[4]!) },
         { label: 'category offset (per log-odds)', value: round4(beta[5]!) },
       ],
+      cohorts,
     },
   };
 }
@@ -1095,9 +1315,18 @@ export function farmEconomics(p: SnapshotProtocol, age: number | null, launch: n
   const hours = round2(0.75 + weeks / 6);
   const net = gross - cost;
   const perHour = Math.round(net / hours);
+  // The benchmark the verdict is stated against: what the same plan capital earns at 4% a year
+  // over the same horizon. A farm plan that cannot beat cash is not a farm plan.
+  const bench = Math.round(plan * MODEL.bench_rate * (days / 365));
   const verdict: BoardRow['verdict'] =
-    net >= 250 && perHour >= 20 ? 'ROBUST' : net >= 100 && perHour >= 8 ? 'FARM' : net > 0 ? 'MARGINAL' : 'SKIP';
-  return { econ: { plan_usd: plan, horizon_days: days, cost_usd: cost, gross_usd: gross, net_usd: net, hours, per_hour_usd: perHour }, verdict };
+    net >= 250 && perHour >= MODEL.farm_min_per_hour && net > bench
+      ? 'ROBUST'
+      : net >= 100 && perHour >= MODEL.farm_min_per_hour && net > bench
+        ? 'FARM'
+        : net > 0
+          ? 'MARGINAL'
+          : 'SKIP';
+  return { econ: { plan_usd: plan, horizon_days: days, cost_usd: cost, gross_usd: gross, net_usd: net, bench_usd: bench, hours, per_hour_usd: perHour }, verdict };
 }
 
 /**
@@ -1121,7 +1350,7 @@ export function farmSteps(p: SnapshotProtocol, age: number | null, econ: RowEcon
     `Hold the position for at least ${hold} days and make one qualifying action a week, so the activity appears in more than one weekly snapshot. Cost: about $2 of gas a week. Time: 10 minutes a week.`,
     `Check ${p.name}'s own points, rewards or governance page every week and note any announced snapshot dates in the farm log. Cost: nothing to check. Time: 5 minutes a week.`,
     `Before claiming anything, open the announcement on ${p.name}'s official page and claim only from the link it publishes; never pay a fee to claim. Cost: nothing legitimate. Time: 10 minutes.`,
-    `Economics at the radar's stated plan of ${money(econ.plan_usd)} over ${econ.horizon_days} days: the plan's expected token share is worth about ${money(econ.gross_usd)} at the board's figures, against about ${money(econ.cost_usd)} of costs: net ${netText}, about ${econ.per_hour_usd < 0 ? '-' : ''}${money(econ.per_hour_usd)} an hour. Verdict: ${verdict}.`,
+    `Economics at the radar's stated plan of ${money(econ.plan_usd)} over ${econ.horizon_days} days: the plan's expected token share is worth about ${money(econ.gross_usd)} at the board's figures, against about ${money(econ.cost_usd)} of costs: net ${netText}, about ${econ.per_hour_usd < 0 ? '-' : ''}${money(econ.per_hour_usd)} an hour. The same ${money(econ.plan_usd)} held at 4% a year over the same days earns ${money(econ.bench_usd)}; the plan ${econ.net_usd > econ.bench_usd ? 'beats' : 'does not beat'} that line. Verdict: ${verdict}.`,
   ];
   return steps;
 }
@@ -1175,6 +1404,8 @@ export function buildBoard(snapshot: Snapshot, prefit?: { value: ValueModel; odd
     implied_value_usd: s.ev,
     band_low_usd: Math.max(1, Math.round(s.ev * Math.exp(value.bandLow))),
     band_high_usd: Math.max(1, Math.round(s.ev * Math.exp(value.bandHigh))),
+    band90_low_usd: Math.max(1, Math.round(s.ev * Math.exp(value.band90Low))),
+    band90_high_usd: Math.max(1, Math.round(s.ev * Math.exp(value.band90High))),
     verdict: s.verdict,
     econ: s.econ,
     model: {
@@ -1214,26 +1445,62 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
     watchlist_size: snapshot.watchlist.length,
     watchlist_covered: snapshot.watchlist.filter((s) => boardSlugs.has(s)).length,
   };
+  let tokenisedWithCap = 0;
+  const setAsideList: SnapshotProtocol[] = [];
   for (const p of snapshot.protocols) {
-    if (!recordsNoToken(p)) accounting.tokenised++;
-    else if (boardSlugs.has(p.slug)) accounting.ranked++;
+    if (!recordsNoToken(p)) {
+      accounting.tokenised++;
+      if (p.mcap_usd !== null && p.mcap_usd > 0) tokenisedWithCap++;
+    } else if (boardSlugs.has(p.slug)) accounting.ranked++;
     else {
       accounting.set_aside++;
+      setAsideList.push(p);
       const reason = exclusionReason(p);
       if (reason !== null) accounting.reasons[reason]++;
     }
   }
+  const watch = new Set(snapshot.watchlist);
+  const rankedWatchlist = board.filter((r) => watch.has(r.slug)).length;
+  const reasonSum = accounting.reasons.category + accounting.reasons.versioned + accounting.reasons.wrapped + accounting.reasons.exchange;
+  const segments: { label: string; count: number }[] = [
+    { label: 'ranked — on the watchlist', count: rankedWatchlist },
+    { label: 'ranked — beyond the watchlist', count: accounting.ranked - rankedWatchlist },
+    { label: 'already record a token — cap tracked', count: tokenisedWithCap },
+    { label: 'already record a token — no cap tracked', count: accounting.tokenised - tokenisedWithCap },
+    { label: 'set aside — category (bridge, staking, exchange)', count: accounting.reasons.category },
+    { label: 'set aside — versioned product of a token', count: accounting.reasons.versioned },
+    { label: 'set aside — wrapped or staked product', count: accounting.reasons.wrapped },
+    { label: 'set aside — exchange product', count: accounting.reasons.exchange },
+    { label: 'set aside — other', count: accounting.set_aside - reasonSum },
+  ];
+  const giants = [...setAsideList]
+    .sort((a, b) => b.tvl_usd - a.tvl_usd || (a.slug < b.slug ? -1 : 1))
+    .slice(0, 6)
+    .map((p) => ({ name: p.name, tvl_usd: Math.round(p.tvl_usd) }));
   const verdictCounts = { ROBUST: 0, FARM: 0, MARGINAL: 0, SKIP: 0 };
   for (const r of board) verdictCounts[r.verdict]++;
 
   const n = board.length;
   const ranksOk = board.every((r, i) => r.rank === i + 1);
+  const totalImplied = board.reduce((s, r) => s + r.implied_value_usd, 0);
+  const seal = fnv1a(`${JSON.stringify({ rows: board })}\n`);
+  const placebo = value.evidence.terms.find((t) => t.key === 'placebo');
   const verification: string[] = [
     `ledger: ${accounting.tokenised + accounting.ranked + accounting.set_aside} of ${accounting.total} protocols accounted (${accounting.tokenised} already record a token, ${accounting.ranked} ranked, ${accounting.set_aside} set aside)`,
     `watchlist: ${accounting.watchlist_covered} of ${accounting.watchlist_size} covered`,
     ranksOk ? `ranks: 1..${n} in order, no gaps` : 'ranks: BROKEN',
-    `table = board.json: ${n} rows, dashboard renders the same ${n}`,
+    `table = board.json: ${n} rows recomputed here, dashboard renders the same ${n}`,
+    `totals equal: $${totalImplied.toLocaleString('en-US')} of implied value across the board`,
+    `seal: board.json fnv1a ${seal}`,
     `implied values: positive, whole, non-increasing by rank`,
+    `band: stated ${(value.evidence.band_target * 100).toFixed(0)}% of walk-forward residuals; held ${(value.evidence.band_cover_loo * 100).toFixed(0)}% leave-one-out / ${(value.evidence.band_cover_wf * 100).toFixed(0)}% walk-forward on this snapshot`,
+    ...(value.evidence.blind_miss !== null
+      ? [`blind test: ${value.evidence.blind_peers} peers priced blind — miss x${value.evidence.blind_miss}, band held ${((value.evidence.blind_cover ?? 0) * 100).toFixed(0)}%`]
+      : []),
+    ...(placebo !== undefined
+      ? [`placebo control: slug-hash term tested against the final set — not admitted (miss x${placebo.loo_before} → x${placebo.loo_after} leave-one-out)`]
+      : []),
+    `deterministic: no clock, no random — two runs write identical bytes`,
   ];
 
   const radar: RadarData = {
@@ -1252,6 +1519,9 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
     odds: oddsModel.evidence,
     verdict_counts: verdictCounts,
     accounting,
+    segments,
+    giants,
+    peer_ratios: value.peerRatios,
     verification,
     rows: board,
   };

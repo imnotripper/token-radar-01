@@ -90,7 +90,7 @@ const top = board[0]!;
 const keptTerms = radar.value.terms.filter((t) => t.kept).map((t) => t.key).join(', ') || 'none';
 process.stdout.write(
   `token radar: ${snapshot.protocols.length} protocols read, ${snapshot.watchlist.length} on the watchlist, ${board.length} pre-token rows ranked\n` +
-    `token radar: value model on ${radar.value.peers} peers keeps ${keptTerms}; held-out miss x${radar.value.loo_miss} (leave-one-out) / x${radar.value.wf_miss} (walk-forward) against x${radar.value.flat_miss} for the flat median\n` +
+    `token radar: value model on ${radar.value.peers} peers keeps ${keptTerms}; held-out miss x${radar.value.loo_miss} (leave-one-out) / x${radar.value.wf_miss} (walk-forward)${radar.value.blind_miss !== null ? ` / x${radar.value.blind_miss} (blind, ${radar.value.blind_peers} peers)` : ''} against x${radar.value.flat_miss} for the flat median\n` +
     `token radar: odds model Brier ${radar.odds.brier_loo} leave-one-out against ${radar.odds.brier_base} for the base rate; band held ${(radar.value.band_cover_loo * 100).toFixed(0)}% / ${(radar.value.band_cover_wf * 100).toFixed(0)}% of held-out peers\n` +
     `token radar: rank 1 is ${top.name} at $${top.implied_value_usd.toLocaleString('en-US')} implied (launch $${top.launch_value_usd.toLocaleString('en-US')} x odds ${top.token_odds}); verdicts ROBUST ${radar.verdict_counts.ROBUST}, FARM ${radar.verdict_counts.FARM}, MARGINAL ${radar.verdict_counts.MARGINAL}, SKIP ${radar.verdict_counts.SKIP}\n` +
     `token radar: wrote board.json, data.js, dashboard/ (${pageFiles.length} files), screenshots/ (${shots.length} images) and dossier.json (${dossier.length} bytes) under ${out}\n`,
